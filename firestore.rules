@@ -1,0 +1,117 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function hasProfile() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function active() { return hasProfile() && me().get('status', 'active') != 'inactive'; }
+    function isRole(r) { return active() && me().role == r; }
+    function isAdmin() { return isRole('admin'); }
+    function isTherapist() { return isRole('therapist'); }
+    function isParent() { return isRole('parent'); }
+    function isStaff() { return isAdmin() || isTherapist(); }
+    function uid() { return request.auth.uid; }
+    function changedOnly(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function idMatches(id) { return request.resource.data.id == id; }
+    function newId(id) { return idMatches(id) && id.size() <= 10; }
+    function childOf(childId) { return get(/databases/$(database)/documents/children/$(childId)).data; }
+    function myChild(childId) { return exists(/databases/$(database)/documents/children/$(childId)) && childOf(childId).parentId == uid(); }
+
+    match /users/{userId} {
+      allow read: if (signedIn() && userId == uid())
+        || isStaff()
+        || (active() && resource.data.role in ['admin', 'therapist']);
+      allow create: if isAdmin() && idMatches(userId) && request.resource.data.role in ['parent', 'therapist', 'admin'];
+      allow update: if isAdmin()
+        || (active() && userId == uid() && changedOnly(['name', 'phone', 'address', 'addressParts']));
+      allow delete: if false;
+    }
+
+    match /children/{childId} {
+      allow read: if isStaff() || (isParent() && resource.data.parentId == uid());
+      allow create, update: if isAdmin() && newId(childId);
+      allow delete: if false;
+    }
+
+    match /sessions/{sessionId} {
+      allow read: if active();
+      allow create: if isAdmin()
+        || (isParent() && newId(sessionId) && request.resource.data.status == 'requested' && myChild(request.resource.data.childId));
+      allow update: if isAdmin()
+        || (isParent() && myChild(resource.data.childId) && changedOnly(['status'])
+            && resource.data.status == 'confirmed' && request.resource.data.status == 'cancel_requested')
+        || (isTherapist() && resource.data.therapistId == uid() && changedOnly(['status'])
+            && request.resource.data.status == 'completed');
+      allow delete: if false;
+    }
+
+    match /requests/{requestId} {
+      allow read: if isAdmin() || (isParent() && resource.data.parentId == uid());
+      allow create: if isParent() && newId(requestId) && request.resource.data.parentId == uid()
+        && request.resource.data.status == 'pending' && myChild(request.resource.data.childId);
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /notes/{noteId} {
+      allow read: if isStaff() || (isParent() && resource.data.parentId == uid());
+      allow create: if (isAdmin() || (isTherapist() && request.resource.data.therapistId == uid())) && newId(noteId);
+      allow update: if isAdmin()
+        || (isTherapist() && resource.data.therapistId == uid() && request.resource.data.therapistId == uid());
+      allow delete: if isAdmin();
+    }
+
+    match /feedback/{feedbackId} {
+      allow read: if resource.data.rating >= 4
+        || isAdmin()
+        || (isParent() && resource.data.parentId == uid());
+      allow create: if isParent() && newId(feedbackId)
+        && (request.resource.data.parentId == uid() || request.resource.data.parentId == null)
+        && request.resource.data.rating is int && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && request.resource.data.get('message', '').size() <= 1000;
+      allow update, delete: if isAdmin();
+    }
+
+    match /announcements/{annId} {
+      allow read: if active();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /inquiries/{inqId} {
+      allow create: if newId(inqId)
+        && request.resource.data.keys().hasOnly(['id', 'name', 'email', 'phone', 'childAge', 'topic', 'message', 'status', 'createdAt'])
+        && request.resource.data.status == 'new'
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80
+        && request.resource.data.email is string && request.resource.data.email.size() <= 120
+        && request.resource.data.message is string && request.resource.data.message.size() > 0 && request.resource.data.message.size() <= 1000
+        && request.resource.data.get('phone', '').size() <= 30
+        && request.resource.data.get('childAge', '').size() <= 40;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /settings/{docId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && docId == 'center';
+      allow delete: if false;
+    }
+
+    match /counters/{prefix} {
+      allow read: if active() || prefix == 'Q';
+      allow create, update: if (active() || prefix == 'Q')
+        && request.resource.data.keys().hasOnly(['last'])
+        && request.resource.data.last is int
+        && request.resource.data.last > (resource == null ? 0 : resource.data.last)
+        && request.resource.data.last <= (resource == null ? 0 : resource.data.last) + 500;
+      allow delete: if false;
+    }
+
+    match /notifications/{notifId} {
+      allow read: if isAdmin() || (active() && resource.data.userId == uid());
+      allow create: if active() && newId(notifId) && request.resource.data.read == false;
+      allow update: if isAdmin() || (active() && resource.data.userId == uid() && changedOnly(['read']));
+      allow delete: if isAdmin() || (active() && resource.data.userId == uid());
+    }
+  }
+}
